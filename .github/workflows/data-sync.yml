@@ -1,16 +1,25 @@
 name: 官方数据同步
 
 # 背景：生产服务器（154.219.122.205）出口 IP 被中国福彩网 / 中国体彩网 WAF 拦截，
-# 返回 403 / 567，容器内无法直接调用官方接口。本工作流在 GitHub Actions runner
-# 上拉取官方开奖并生成 CSV，再推送服务器做幂等导入，全程不写任何随机兜底数据。
+# 返回 403 / 567，容器内无法直接调用官方接口（已在服务器侧实测：连官网首页都 403，
+# 带 Cookie / Referer / X-Requested-With 均无效，属 IP 层拦截）。
+# 本工作流尝试在 GitHub Actions runner 上拉取官方开奖并生成 CSV，再推送到服务器做幂等导入，
+# 全程不写任何随机兜底数据。
+#
+# 注意：runner 出口为境外机房 IP，官方站点对境外 IP 同样会拦。因此本工作流在每次运行时
+# 会把「两个官网的探测状态码」和「拉取失败原文」写入 Step Summary，便于快速判定当前通路是否可用：
+#   - 探测 200 且拉取成功 → runner 通路可用，可恢复 schedule 定时；
+#   - 探测 403 / 567        → runner 同被 WAF 拦，改用国内节点执行（见 docs/DATA-SYNC.md）。
 
 on:
   schedule:
     # UTC 13:35 = 北京时间 21:35，晚于各彩种开奖与官网更新
     - cron: "35 13 * * *"
-  # 代码合并到 main 后立即补一次数据，也便于手动验证通路
+  # 仅在改动本文件时触发一次，用于验证通路；日常不随业务提交重复执行
   push:
     branches: [main]
+    paths:
+      - ".github/workflows/data-sync.yml"
   workflow_dispatch:
 
 permissions:
@@ -37,17 +46,48 @@ jobs:
       - name: 探测官方接口可达性
         run: |
           UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+          egress=$(curl -s --max-time 10 https://api.ipify.org || echo "unknown")
           cwl=$(curl -s -o /dev/null -w "%{http_code}" --max-time 20 \
             -H "User-Agent: $UA" -H "Referer: https://www.cwl.gov.cn/" \
             "https://www.cwl.gov.cn/cwl_admin/front/cwlkj/search/kjxx/findDrawNotice?name=3d&issueCount=&issueStart=&issueEnd=&dayStart=&dayEnd=&pageNo=1&pageSize=1&week=&systemType=PC")
           spo=$(curl -s -o /dev/null -w "%{http_code}" --max-time 20 \
             -H "User-Agent: $UA" -H "Referer: https://www.sporttery.cn/" \
             "https://webapi.sporttery.cn/gateway/lottery/getHistoryPageListV1.qry?gameNo=85&provinceId=0&pageSize=1&isVerify=1&pageNo=1")
-          echo "cwl=$cwl sporttery=$spo"
+          home_cwl=$(curl -s -o /dev/null -w "%{http_code}" --max-time 20 -H "User-Agent: $UA" https://www.cwl.gov.cn/)
+          echo "egress=$egress cwl=$cwl sporttery=$spo cwl_home=$home_cwl"
+          {
+            echo "### 通路探测（runner 出口 IP ${egress}）"
+            echo ""
+            echo "| 目标 | HTTP 状态 |"
+            echo "| --- | --- |"
+            echo "| 福彩首页 cwl.gov.cn | ${home_cwl} |"
+            echo "| 福彩接口 findDrawNotice | ${cwl} |"
+            echo "| 体彩接口 getHistoryPageListV1 | ${spo} |"
+            echo ""
+            echo "200 = 可直连；403 / 567 = 被 WAF 拦截（该 IP 段不可用）。"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: 拉取开奖并生成 CSV
         working-directory: backend
-        run: python scripts/fetch_to_csv.py --pages 1 --out ../data/history_sync.csv
+        run: |
+          log=/tmp/fetch.log
+          python scripts/fetch_to_csv.py --pages 2 --out ../data/history_sync.csv 2>&1 | tee "$log"
+          rc=${PIPESTATUS[0]}
+          {
+            echo ""
+            echo "### 拉取输出"
+            echo ""
+            echo '```'
+            tail -40 "$log"
+            echo '```'
+            echo ""
+            if [ "$rc" -ne 0 ]; then
+              echo "**结论：本次拉取失败（exit ${rc}），未生成 CSV，未改动线上数据。**"
+            else
+              echo "**结论：拉取成功，CSV 行数 $(wc -l < ../data/history_sync.csv)。**"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
 
       - name: 上传 CSV 到服务器
         uses: appleboy/scp-action@v0.1.7
