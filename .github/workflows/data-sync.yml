@@ -8,6 +8,9 @@ on:
   schedule:
     # UTC 13:35 = 北京时间 21:35，晚于各彩种开奖与官网更新
     - cron: "35 13 * * *"
+  # 代码合并到 main 后立即补一次数据，也便于手动验证通路
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
