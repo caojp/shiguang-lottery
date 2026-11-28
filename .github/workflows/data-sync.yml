@@ -1,15 +1,16 @@
 name: 官方数据同步
 
-# 背景：生产服务器（154.219.122.205）出口 IP 被中国福彩网 / 中国体彩网 WAF 拦截，
-# 返回 403 / 567，容器内无法直接调用官方接口（已在服务器侧实测：连官网首页都 403，
-# 带 Cookie / Referer / X-Requested-With 均无效，属 IP 层拦截）。
-# 本工作流尝试在 GitHub Actions runner 上拉取官方开奖并生成 CSV，再推送到服务器做幂等导入，
-# 全程不写任何随机兜底数据。
+# 背景：生产服务器（154.219.122.205）与 GitHub Actions runner 的出口 IP 均被
+# 中国福彩网（网宿 WAF，403）与中国体彩网（腾讯云 EO，567）按 IP 拦截，
+# 服务器侧已实测：连官网首页都 403，带 Cookie / Referer / X-Requested-With 均无法绕过。
 #
-# 注意：runner 出口为境外机房 IP，官方站点对境外 IP 同样会拦。因此本工作流在每次运行时
-# 会把「两个官网的探测状态码」和「拉取失败原文」写入 Step Summary，便于快速判定当前通路是否可用：
-#   - 探测 200 且拉取成功 → runner 通路可用，可恢复 schedule 定时；
-#   - 探测 403 / 567        → runner 同被 WAF 拦，改用国内节点执行（见 docs/DATA-SYNC.md）。
+# 因此本工作流改为「探测门禁」模式，不再假设 runner 一定能取数：
+#   1. 先探测两个官网的真实状态码，并把探测结果写进 Step Summary（匿名可见，无需登录看日志）；
+#   2. 探测 200 → 继续拉取、推送、导入（全自动链路可用）；
+#   3. 探测 403 / 567 → 跳过拉取，本次运行保持成功，同步由国内出口 IP 的节点承担（见 docs/DATA-SYNC.md）；
+#   4. 官方一旦放开 IP，无需改代码，下一次定时任务会自动恢复全自动同步。
+#
+# 全程不写任何随机兜底数据。
 
 on:
   schedule:
@@ -43,18 +44,25 @@ jobs:
       - name: 安装依赖（仅 httpx，脚本不碰数据库）
         run: pip install "httpx>=0.27"
 
-      - name: 探测官方接口可达性
+      - name: 探测官方接口可达性（决定是否执行同步）
+        id: probe
         run: |
           UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
           egress=$(curl -s --max-time 10 https://api.ipify.org || echo "unknown")
+          home_cwl=$(curl -s -o /dev/null -w "%{http_code}" --max-time 20 -H "User-Agent: $UA" https://www.cwl.gov.cn/)
           cwl=$(curl -s -o /dev/null -w "%{http_code}" --max-time 20 \
             -H "User-Agent: $UA" -H "Referer: https://www.cwl.gov.cn/" \
             "https://www.cwl.gov.cn/cwl_admin/front/cwlkj/search/kjxx/findDrawNotice?name=3d&issueCount=&issueStart=&issueEnd=&dayStart=&dayEnd=&pageNo=1&pageSize=1&week=&systemType=PC")
           spo=$(curl -s -o /dev/null -w "%{http_code}" --max-time 20 \
             -H "User-Agent: $UA" -H "Referer: https://www.sporttery.cn/" \
             "https://webapi.sporttery.cn/gateway/lottery/getHistoryPageListV1.qry?gameNo=85&provinceId=0&pageSize=1&isVerify=1&pageNo=1")
-          home_cwl=$(curl -s -o /dev/null -w "%{http_code}" --max-time 20 -H "User-Agent: $UA" https://www.cwl.gov.cn/)
-          echo "egress=$egress cwl=$cwl sporttery=$spo cwl_home=$home_cwl"
+
+          reachable=1
+          [ "$cwl" = "200" ] || reachable=0
+          [ "$spo" = "200" ] || reachable=0
+          echo "reachable=$reachable" >> "$GITHUB_OUTPUT"
+          echo "egress=$egress cwl=$cwl sporttery=$spo cwl_home=$home_cwl reachable=$reachable"
+
           {
             echo "### 通路探测（runner 出口 IP ${egress}）"
             echo ""
@@ -64,10 +72,24 @@ jobs:
             echo "| 福彩接口 findDrawNotice | ${cwl} |"
             echo "| 体彩接口 getHistoryPageListV1 | ${spo} |"
             echo ""
-            echo "200 = 可直连；403 / 567 = 被 WAF 拦截（该 IP 段不可用）。"
+            if [ "$reachable" = "1" ]; then
+              echo "**结论：runner 可直连官方接口，本次执行拉取与同步。**"
+            else
+              echo "**结论：runner 出口 IP 被 WAF 拦截（403 / 567），本次跳过拉取；同步由国内出口 IP 节点承担，见 docs/DATA-SYNC.md。**"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 跳过说明
+        if: steps.probe.outputs.reachable != '1'
+        run: |
+          echo "runner 出口 IP 不可用，已跳过拉取；线上数据由国内节点（本机计划任务 Shiguang-Lottery-DataSync）同步。"
+          {
+            echo ""
+            echo "**本次运行：跳过（探测器判定 IP 被拦）。**"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: 拉取开奖并生成 CSV
+        if: steps.probe.outputs.reachable == '1'
         working-directory: backend
         run: |
           log=/tmp/fetch.log
@@ -90,6 +112,7 @@ jobs:
           exit "$rc"
 
       - name: 上传 CSV 到服务器
+        if: steps.probe.outputs.reachable == '1'
         uses: appleboy/scp-action@v0.1.7
         with:
           host: ${{ secrets.SERVER_HOST }}
@@ -102,6 +125,7 @@ jobs:
           overwrite: true
 
       - name: 导入数据库并校验
+        if: steps.probe.outputs.reachable == '1'
         uses: appleboy/ssh-action@v1.2.0
         with:
           host: ${{ secrets.SERVER_HOST }}

@@ -24,6 +24,8 @@ backend/uvicorn_log.txt
 backend/*_log.txt
 data/history_official.csv
 data/*.csv
+# 数据同步脚本的运行日志（ops/sync-official-data.ps1 产出）
+logs/
 .idea/
 .vscode/
 .DS_Store
