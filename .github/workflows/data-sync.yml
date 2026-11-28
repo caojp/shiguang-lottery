@@ -1,0 +1,85 @@
+name: 官方数据同步
+
+# 背景：生产服务器（154.219.122.205）出口 IP 被中国福彩网 / 中国体彩网 WAF 拦截，
+# 返回 403 / 567，容器内无法直接调用官方接口。本工作流在 GitHub Actions runner
+# 上拉取官方开奖并生成 CSV，再推送服务器做幂等导入，全程不写任何随机兜底数据。
+
+on:
+  schedule:
+    # UTC 13:35 = 北京时间 21:35，晚于各彩种开奖与官网更新
+    - cron: "35 13 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: data-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: 拉取官方开奖并同步入库
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 安装依赖（仅 httpx，脚本不碰数据库）
+        run: pip install "httpx>=0.27"
+
+      - name: 探测官方接口可达性
+        run: |
+          UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+          cwl=$(curl -s -o /dev/null -w "%{http_code}" --max-time 20 \
+            -H "User-Agent: $UA" -H "Referer: https://www.cwl.gov.cn/" \
+            "https://www.cwl.gov.cn/cwl_admin/front/cwlkj/search/kjxx/findDrawNotice?name=3d&issueCount=&issueStart=&issueEnd=&dayStart=&dayEnd=&pageNo=1&pageSize=1&week=&systemType=PC")
+          spo=$(curl -s -o /dev/null -w "%{http_code}" --max-time 20 \
+            -H "User-Agent: $UA" -H "Referer: https://www.sporttery.cn/" \
+            "https://webapi.sporttery.cn/gateway/lottery/getHistoryPageListV1.qry?gameNo=85&provinceId=0&pageSize=1&isVerify=1&pageNo=1")
+          echo "cwl=$cwl sporttery=$spo"
+
+      - name: 拉取开奖并生成 CSV
+        working-directory: backend
+        run: python scripts/fetch_to_csv.py --pages 1 --out ../data/history_sync.csv
+
+      - name: 上传 CSV 到服务器
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          port: ${{ secrets.SERVER_PORT || 22 }}
+          source: "data/history_sync.csv"
+          target: "/opt/shiguang/deploy/sync"
+          strip_components: 1
+          overwrite: true
+
+      - name: 导入数据库并校验
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          port: ${{ secrets.SERVER_PORT || 22 }}
+          script: |
+            set -euo pipefail
+            cd /opt/shiguang/deploy
+
+            docker cp sync/history_sync.csv shiguang-backend:/tmp/history_sync.csv
+            docker exec shiguang-backend python scripts/import_history.py --csv /tmp/history_sync.csv
+
+            echo "等待后端就绪…"
+            ok=""
+            for i in $(seq 1 20); do
+              if curl -fsS http://127.0.0.1:8080/api/health >/dev/null 2>&1; then ok=1; break; fi
+              sleep 3
+            done
+            [ -n "$ok" ] || { echo "后端健康检查失败"; exit 1; }
+
+            echo "--- 数据状态 ---"
+            curl -fsS http://127.0.0.1:8080/api/data/status
+            echo ""
